@@ -1,4 +1,4 @@
-# The illusion of predictability: quantifying random seed instability in machine learning for small clinical datasets
+# Random train-test partitioning induces performance instability and compromises model selection in small clinical datasets
 
 > *The DOI for this paper will be provided here following its official publication.*
 
@@ -7,7 +7,7 @@
 ## General Description
 
 This repository contains the supplementary for the paper:  
-**"The illusion of predictability: quantifying random seed instability in machine learning for small clinical datasets"**.
+**"Random train-test partitioning induces performance instability and compromises model selection in small clinical datasets"**.
 
 <br>
 

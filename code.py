@@ -1492,3 +1492,964 @@ plt.savefig(f"{SIM_IND_DIR}/Figure_S8_Bias_and_RMSE_Reference.png", dpi=300, bbo
 plt.close()
 
 print("All clinical and simulation outputs exported.")
+
+
+# Extended Reference-Population Simulation Analyses
+# (Calibration Instability, Patient-Level Risk Drift, Empirical CI Coverage,
+# Analytical Sample-Size Benchmarking, Failure Boundaries, and Model-Selection Optimism)
+# Note: Runs standalone or appended to the primary notebook without overwriting its outputs.
+
+import os
+import warnings
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from scipy import stats
+from scipy.special import logit, expit
+from scipy.optimize import minimize_scalar, curve_fit
+from sklearn.datasets import make_classification
+from sklearn.model_selection import train_test_split, StratifiedKFold
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import roc_auc_score, brier_score_loss
+from xgboost import XGBClassifier
+from tqdm.auto import tqdm
+
+np.random.seed(42)
+warnings.filterwarnings("ignore")
+plt.style.use("default")
+
+# Directory configuration (modify ROOT_DIR if running in a different environment)
+ROOT_DIR = "."
+EXT_OUT_DIR = os.path.join(ROOT_DIR, "outputs", "extended_simulation")
+EXT_DATA_DIR = os.path.join(EXT_OUT_DIR, "data")
+EXT_TABLES_DIR = os.path.join(EXT_OUT_DIR, "tables")
+EXT_FIGS_DIR = os.path.join(EXT_OUT_DIR, "figures")
+
+for folder in [EXT_OUT_DIR, EXT_DATA_DIR, EXT_TABLES_DIR, EXT_FIGS_DIR]:
+    os.makedirs(folder, exist_ok=True)
+
+N_POOL = 50000
+N_REF = 10000
+SIM_SEEDS = 100
+DGP_SEED = 42
+CHECKPOINT_EVERY = 10
+
+
+# Data-Generating Process and Statistical Utilities
+
+def build_ext_dgp_pool_and_ref(
+    n_features=15,
+    imbalance=(0.8, 0.2),
+    class_sep=0.8,
+    noise_type="Boundary",
+    noise_level=0.15,
+    dgp_seed=DGP_SEED,
+):
+    """Generate synthetic population split into a 50,000-observation pool and a 10,000-observation reference set."""
+    n_inf = max(2, int(round(n_features * 0.6)))
+    n_red = max(0, int(round(n_features * 0.2)))
+    X_all, y_all = make_classification(
+        n_samples=N_POOL + N_REF,
+        n_features=n_features,
+        n_informative=n_inf,
+        n_redundant=n_red,
+        n_clusters_per_class=2,
+        flip_y=0.0,
+        weights=list(imbalance),
+        class_sep=class_sep,
+        random_state=dgp_seed,
+    )
+
+    if noise_type == "Boundary" and noise_level > 0:
+        clf_probe = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=dgp_seed)
+        clf_probe.fit(X_all, y_all)
+        probs = clf_probe.predict_proba(X_all)[:, 1]
+        boundary_distance = np.abs(probs - 0.5)
+        n_flip = int(len(y_all) * noise_level)
+        ambiguous_idx = np.argsort(boundary_distance)[:n_flip]
+        y_all = y_all.copy()
+        y_all[ambiguous_idx] = 1 - y_all[ambiguous_idx]
+
+    X_pool, X_ref, y_pool, y_ref = train_test_split(
+        X_all, y_all, test_size=N_REF, random_state=dgp_seed, stratify=y_all
+    )
+    pos_idx = np.where(y_pool == 1)[0]
+    neg_idx = np.where(y_pool == 0)[0]
+    pos_rate = float(np.mean(y_pool == 1))
+    return X_pool, y_pool, X_ref, y_ref, pos_idx, neg_idx, pos_rate
+
+
+def ext_stratified_subsample(X_pool, y_pool, pos_idx, neg_idx, pos_rate, n_size, seed):
+    rng = np.random.RandomState(seed)
+    n_pos = max(2, int(round(n_size * pos_rate)))
+    n_neg = n_size - n_pos
+    chosen = np.concatenate([
+        rng.choice(pos_idx, size=n_pos, replace=False),
+        rng.choice(neg_idx, size=n_neg, replace=False),
+    ])
+    rng.shuffle(chosen)
+    return X_pool[chosen], y_pool[chosen]
+
+
+def get_ext_model(model_name, seed, balanced=False):
+    """
+    Instantiate classifiers. Unweighted models estimate empirical posterior probabilities
+    for unbiased Brier Score and Calibration-in-the-Large; balanced models match the
+    discrimination-weighted baseline.
+    """
+    cw = "balanced" if balanced else None
+    if model_name == "LogisticRegression":
+        return LogisticRegression(max_iter=1000, class_weight=cw, random_state=seed)
+    elif model_name == "XGBoost":
+        return XGBClassifier(
+            n_estimators=100, max_depth=3, learning_rate=0.05,
+            eval_metric="logloss", random_state=seed, n_jobs=1
+        )
+    elif model_name == "RandomForest":
+        return RandomForestClassifier(
+            n_estimators=100, class_weight=cw, random_state=seed, n_jobs=1
+        )
+    raise ValueError(f"Unsupported model: {model_name}")
+
+
+def calibration_intercept_and_slope(y_true, y_prob):
+    """Compute logistic calibration slope and calibration-in-the-large (intercept with unit slope)."""
+    if len(np.unique(y_true)) < 2:
+        return np.nan, np.nan
+    p = np.clip(np.asarray(y_prob, dtype=float), 1e-6, 1.0 - 1e-6)
+    lp = logit(p)
+    if np.std(lp) < 1e-9:
+        return np.nan, np.nan
+
+    try:
+        lr_cal = LogisticRegression(C=1e6, solver="lbfgs", max_iter=1000)
+        lr_cal.fit(lp.reshape(-1, 1), y_true)
+        cal_slope = float(lr_cal.coef_[0, 0])
+    except Exception:
+        cal_slope = np.nan
+
+    try:
+        def neg_ll(alpha):
+            q = np.clip(expit(alpha + lp), 1e-12, 1.0 - 1e-12)
+            return -np.mean(y_true * np.log(q) + (1.0 - y_true) * np.log(1.0 - q))
+
+        res = minimize_scalar(neg_ll, bounds=(-10.0, 10.0), method="bounded")
+        cal_intercept = float(res.x)
+    except Exception:
+        cal_intercept = np.nan
+
+    return cal_intercept, cal_slope
+
+
+def compute_ece(y_true, y_prob, n_bins=10):
+    """Compute uniform-bin Expected Calibration Error."""
+    y_true = np.asarray(y_true)
+    y_prob = np.asarray(y_prob)
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = len(y_true)
+    for i in range(n_bins):
+        if i == n_bins - 1:
+            mask = (y_prob >= bins[i]) & (y_prob <= bins[i + 1])
+        else:
+            mask = (y_prob >= bins[i]) & (y_prob < bins[i + 1])
+        if np.any(mask):
+            ece += (np.sum(mask) / n) * abs(float(np.mean(y_true[mask])) - float(np.mean(y_prob[mask])))
+    return float(ece)
+
+
+def fit_predict_repeated_cv_ensemble(model_name, X_sample, y_sample, X_ref, seed, n_repeats=5, n_splits=5, balanced=False):
+    """Fit 5x5 repeated stratified CV and return mean OOF AUC alongside averaged fold-model predictions on X_ref."""
+    oof_aucs = []
+    ref_preds_accum = np.zeros(len(X_ref), dtype=float)
+    n_models = 0
+
+    for rep_i in range(n_repeats):
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed * 100 + rep_i)
+        oof_probs = np.zeros(len(y_sample), dtype=float)
+        for tr_idx, val_idx in skf.split(X_sample, y_sample):
+            clf = get_ext_model(model_name, seed * 100 + rep_i, balanced=balanced)
+            clf.fit(X_sample[tr_idx], y_sample[tr_idx])
+            oof_probs[val_idx] = clf.predict_proba(X_sample[val_idx])[:, 1]
+            ref_preds_accum += clf.predict_proba(X_ref)[:, 1]
+            n_models += 1
+        if len(np.unique(y_sample)) > 1:
+            oof_aucs.append(roc_auc_score(y_sample, oof_probs))
+
+    rep_cv_auc = float(np.mean(oof_aucs)) if oof_aucs else np.nan
+    ref_probs_ensemble = ref_preds_accum / max(n_models, 1)
+    return rep_cv_auc, ref_probs_ensemble
+
+
+# Calibration Instability and Patient-Level Risk Drift
+
+CAL_CSV = os.path.join(EXT_DATA_DIR, "Calibration_and_Risk_Drift_Log.csv")
+DRIFT_CSV = os.path.join(EXT_DATA_DIR, "Patient_Level_Risk_Drift_Summary.csv")
+
+cal_sample_sizes = [75, 150, 300, 500, 1000]
+cal_imbalances = [((0.5, 0.5), "50/50"), ((0.8, 0.2), "80/20"), ((0.95, 0.05), "95/5")]
+cal_models = [
+    ("LogisticRegression", False, "LR (Unweighted)"),
+    ("RandomForest", False, "RF (Unweighted)"),
+    ("RandomForest", True, "RF (Balanced)"),
+    ("XGBoost", False, "XGBoost"),
+]
+
+ext_dgp_cache = {}
+for imb_tup, imb_str in cal_imbalances:
+    ext_dgp_cache[imb_str] = build_ext_dgp_pool_and_ref(
+        n_features=15, imbalance=imb_tup, class_sep=0.8, noise_type="Boundary", noise_level=0.15, dgp_seed=DGP_SEED
+    )
+
+cal_key_cols = ["Imbalance", "N_Size", "Model_Label", "Validation_Strategy"]
+completed_cal = set()
+if os.path.exists(CAL_CSV) and os.path.getsize(CAL_CSV) > 0:
+    df_cal_chk = pd.read_csv(CAL_CSV).drop_duplicates(subset=cal_key_cols + ["Seed"])
+    df_cal_chk.to_csv(CAL_CSV, index=False)
+    grp_cal = df_cal_chk.groupby(cal_key_cols).size()
+    completed_cal = set(grp_cal[grp_cal >= SIM_SEEDS].index.tolist())
+
+completed_drift = set()
+if os.path.exists(DRIFT_CSV) and os.path.getsize(DRIFT_CSV) > 0:
+    df_drift_chk = pd.read_csv(DRIFT_CSV).drop_duplicates(subset=cal_key_cols)
+    df_drift_chk.to_csv(DRIFT_CSV, index=False)
+    completed_drift = set(
+        zip(df_drift_chk["Imbalance"], df_drift_chk["N_Size"], df_drift_chk["Model_Label"], df_drift_chk["Validation_Strategy"])
+    )
+
+cal_tasks = []
+for imb_tup, imb_str in cal_imbalances:
+    for n_sz in cal_sample_sizes:
+        for m_name, is_bal, m_label in cal_models:
+            key_h = (imb_str, n_sz, m_label, "Single Holdout (80/20)")
+            key_r = (imb_str, n_sz, m_label, "Repeated 5-Fold CV (5x5)")
+            if (
+                key_h not in completed_cal
+                or key_r not in completed_cal
+                or key_h not in completed_drift
+                or key_r not in completed_drift
+            ):
+                cal_tasks.append((imb_str, n_sz, m_name, is_bal, m_label))
+
+for imb_str, n_sz, m_name, is_bal, m_label in tqdm(cal_tasks, desc="Calibration & Risk Drift"):
+    X_pool, y_pool, X_ref, y_ref, pos_idx, neg_idx, pos_rate = ext_dgp_cache[imb_str]
+    prob_mat_holdout = np.zeros((SIM_SEEDS, N_REF), dtype=np.float32)
+    prob_mat_repcv = np.zeros((SIM_SEEDS, N_REF), dtype=np.float32)
+    seed_rows = []
+
+    for s_idx in range(SIM_SEEDS):
+        X_sample, y_sample = ext_stratified_subsample(X_pool, y_pool, pos_idx, neg_idx, pos_rate, n_sz, s_idx)
+        X_tr, X_te, y_tr, y_te = train_test_split(X_sample, y_sample, test_size=0.20, random_state=s_idx, stratify=y_sample)
+
+        clf_h = get_ext_model(m_name, s_idx, balanced=is_bal)
+        clf_h.fit(X_tr, y_tr)
+        p_te_h = clf_h.predict_proba(X_te)[:, 1]
+        p_ref_h = clf_h.predict_proba(X_ref)[:, 1]
+        prob_mat_holdout[s_idx, :] = p_ref_h.astype(np.float32)
+
+        auc_te_h = roc_auc_score(y_te, p_te_h) if len(np.unique(y_te)) > 1 else np.nan
+        auc_ref_h = roc_auc_score(y_ref, p_ref_h)
+        int_h, slp_h = calibration_intercept_and_slope(y_ref, p_ref_h)
+        brier_h = brier_score_loss(y_ref, p_ref_h)
+        ece_h = compute_ece(y_ref, p_ref_h)
+
+        seed_rows.append({
+            "Imbalance": imb_str, "N_Size": n_sz, "Model_Label": m_label, "Balanced_Weights": is_bal,
+            "Validation_Strategy": "Single Holdout (80/20)", "Seed": s_idx,
+            "Internal_AUC": auc_te_h, "Reference_AUC": auc_ref_h,
+            "Reference_Brier": brier_h, "Reference_ECE": ece_h,
+            "Cal_Intercept": int_h, "Cal_Slope": slp_h,
+        })
+
+        auc_oof_r, p_ref_r = fit_predict_repeated_cv_ensemble(
+            m_name, X_sample, y_sample, X_ref, s_idx, n_repeats=5, n_splits=5, balanced=is_bal
+        )
+        prob_mat_repcv[s_idx, :] = p_ref_r.astype(np.float32)
+
+        auc_ref_r = roc_auc_score(y_ref, p_ref_r)
+        int_r, slp_r = calibration_intercept_and_slope(y_ref, p_ref_r)
+        brier_r = brier_score_loss(y_ref, p_ref_r)
+        ece_r = compute_ece(y_ref, p_ref_r)
+
+        seed_rows.append({
+            "Imbalance": imb_str, "N_Size": n_sz, "Model_Label": m_label, "Balanced_Weights": is_bal,
+            "Validation_Strategy": "Repeated 5-Fold CV (5x5)", "Seed": s_idx,
+            "Internal_AUC": auc_oof_r, "Reference_AUC": auc_ref_r,
+            "Reference_Brier": brier_r, "Reference_ECE": ece_r,
+            "Cal_Intercept": int_r, "Cal_Slope": slp_r,
+        })
+
+    drift_rows = []
+    for strat_lbl, p_mat in [("Single Holdout (80/20)", prob_mat_holdout), ("Repeated 5-Fold CV (5x5)", prob_mat_repcv)]:
+        p_sd_per_patient = np.std(p_mat, axis=0, ddof=1)
+        p_iqr_per_patient = np.percentile(p_mat, 75, axis=0) - np.percentile(p_mat, 25, axis=0)
+
+        for thr_name, thr_val in [("Prevalence_Matched", pos_rate), ("Fixed_0.50", 0.50)]:
+            pos_frac = np.mean(p_mat >= thr_val, axis=0)
+            pairwise_flip_prob = 2.0 * pos_frac * (1.0 - pos_frac)
+            non_unanimous_pct = np.mean((pos_frac > 0.0) & (pos_frac < 1.0)) * 100.0
+            if thr_name == "Prevalence_Matched":
+                flip_prev = float(np.mean(pairwise_flip_prob) * 100.0)
+                ambig_prev = float(non_unanimous_pct)
+            else:
+                flip_050 = float(np.mean(pairwise_flip_prob) * 100.0)
+                ambig_050 = float(non_unanimous_pct)
+
+        drift_rows.append({
+            "Imbalance": imb_str, "N_Size": n_sz, "Model_Label": m_label, "Balanced_Weights": is_bal,
+            "Validation_Strategy": strat_lbl,
+            "Patient_Prob_SD_Mean": float(np.mean(p_sd_per_patient)),
+            "Patient_Prob_SD_Median": float(np.median(p_sd_per_patient)),
+            "Patient_Prob_SD_P95": float(np.percentile(p_sd_per_patient, 95)),
+            "Patient_Prob_IQR_Median": float(np.median(p_iqr_per_patient)),
+            "Pairwise_Flip_Pct_PrevThr": flip_prev,
+            "Unstable_Patients_Pct_PrevThr": ambig_prev,
+            "Pairwise_Flip_Pct_050Thr": flip_050,
+            "Unstable_Patients_Pct_050Thr": ambig_050,
+        })
+
+    pd.DataFrame(seed_rows).to_csv(CAL_CSV, mode="a", header=not os.path.exists(CAL_CSV), index=False)
+    pd.DataFrame(drift_rows).to_csv(DRIFT_CSV, mode="a", header=not os.path.exists(DRIFT_CSV), index=False)
+
+
+# Empirical 95% Confidence Interval Coverage (Naive Monte Carlo vs Nadeau-Bengio)
+
+COV_CSV = os.path.join(EXT_DATA_DIR, "Empirical_95CI_Coverage_Log.csv")
+cov_sizes = [75, 150, 300, 500]
+cov_imbs = ["50/50", "80/20"]
+cov_models = ["LogisticRegression", "RandomForest"]
+K_SPLITS = 25
+
+completed_cov_seeds = set()
+if os.path.exists(COV_CSV) and os.path.getsize(COV_CSV) > 0:
+    df_cov_chk = pd.read_csv(COV_CSV).drop_duplicates(subset=["Imbalance", "N_Size", "Model_Name", "Cohort_Seed"])
+    df_cov_chk.to_csv(COV_CSV, index=False)
+    completed_cov_seeds = set(
+        zip(df_cov_chk["Imbalance"], df_cov_chk["N_Size"], df_cov_chk["Model_Name"], df_cov_chk["Cohort_Seed"])
+    )
+
+cov_tasks = []
+for imb in cov_imbs:
+    for n_sz in cov_sizes:
+        for m_name in cov_models:
+            pending_cohorts = [c for c in range(SIM_SEEDS) if (imb, n_sz, m_name, c) not in completed_cov_seeds]
+            if pending_cohorts:
+                cov_tasks.append((imb, n_sz, m_name, pending_cohorts))
+
+for imb_str, n_sz, m_name, pending_cohorts in tqdm(cov_tasks, desc="Empirical CI Coverage"):
+    X_pool, y_pool, X_ref, y_ref, pos_idx, neg_idx, pos_rate = ext_dgp_cache[imb_str]
+    n_test_sz = int(round(0.20 * n_sz))
+    n_train_sz = n_sz - n_test_sz
+
+    buffer_rows = []
+    for c_idx in pending_cohorts:
+        X_coh, y_coh = ext_stratified_subsample(X_pool, y_pool, pos_idx, neg_idx, pos_rate, n_sz, c_idx)
+
+        clf_full = get_ext_model(m_name, c_idx, balanced=True)
+        clf_full.fit(X_coh, y_coh)
+        true_cohort_ref_auc = float(roc_auc_score(y_ref, clf_full.predict_proba(X_ref)[:, 1]))
+
+        split_aucs = []
+        for k_i in range(K_SPLITS):
+            X_tr, X_te, y_tr, y_te = train_test_split(
+                X_coh, y_coh, test_size=0.20, random_state=c_idx * 1000 + k_i, stratify=y_coh
+            )
+            clf_k = get_ext_model(m_name, c_idx * 1000 + k_i, balanced=True)
+            clf_k.fit(X_tr, y_tr)
+            if len(np.unique(y_te)) > 1:
+                split_aucs.append(float(roc_auc_score(y_te, clf_k.predict_proba(X_te)[:, 1])))
+
+        if len(split_aucs) < 5:
+            continue
+        arr = np.array(split_aucs)
+        k_eff = len(arr)
+        t_c = float(stats.t.ppf(0.975, df=k_eff - 1))
+        m_auc = float(np.mean(arr))
+        sd_auc = float(np.std(arr, ddof=1))
+
+        se_naive = sd_auc / np.sqrt(k_eff)
+        se_nb = np.sqrt(((1.0 / k_eff) + (n_test_sz / n_train_sz)) * (sd_auc ** 2))
+
+        naive_lo, naive_hi = m_auc - t_c * se_naive, m_auc + t_c * se_naive
+        nb_lo, nb_hi = m_auc - t_c * se_nb, m_auc + t_c * se_nb
+
+        buffer_rows.append({
+            "Imbalance": imb_str, "N_Size": n_sz, "Model_Name": m_name, "Cohort_Seed": c_idx,
+            "K_Effective": k_eff, "Mean_Split_AUC": m_auc, "True_Cohort_Ref_AUC": true_cohort_ref_auc,
+            "Naive_SE": se_naive, "NB_SE": se_nb,
+            "Naive_Width": naive_hi - naive_lo, "NB_Width": nb_hi - nb_lo,
+            "Naive_Covers_Cohort_Ref": int(naive_lo <= true_cohort_ref_auc <= naive_hi),
+            "NB_Covers_Cohort_Ref": int(nb_lo <= true_cohort_ref_auc <= nb_hi),
+        })
+
+        if len(buffer_rows) >= CHECKPOINT_EVERY:
+            pd.DataFrame(buffer_rows).to_csv(COV_CSV, mode="a", header=not os.path.exists(COV_CSV), index=False)
+            buffer_rows = []
+
+    if buffer_rows:
+        pd.DataFrame(buffer_rows).to_csv(COV_CSV, mode="a", header=not os.path.exists(COV_CSV), index=False)
+
+
+# Failure Boundaries and Factorial Variance Decomposition
+
+FAC_CSV = os.path.join(EXT_DATA_DIR, "Factorial_Failure_Boundaries_Log.csv")
+fac_sizes = [50, 75, 100, 150, 300, 500]
+fac_imbs = [((0.5, 0.5), "50/50"), ((0.8, 0.2), "80/20"), ((0.95, 0.05), "95/5")]
+fac_noises = [0.05, 0.15, 0.25]
+
+fac_scenarios = []
+for n_sz in fac_sizes:
+    for imb_tup, imb_str in fac_imbs:
+        for nl in fac_noises:
+            fac_scenarios.append((n_sz, 15, imb_tup, imb_str, nl))
+for n_sz in [75, 150, 300]:
+    for imb_tup, imb_str in fac_imbs:
+        fac_scenarios.append((n_sz, 45, imb_tup, imb_str, 0.15))
+
+fac_key_cols = ["N_Size", "Features_Count", "Imbalance", "Noise_Level", "Seed"]
+completed_fac_seeds = set()
+if os.path.exists(FAC_CSV) and os.path.getsize(FAC_CSV) > 0:
+    df_fac_chk = pd.read_csv(FAC_CSV).drop_duplicates(subset=fac_key_cols)
+    df_fac_chk.to_csv(FAC_CSV, index=False)
+    completed_fac_seeds = set(
+        zip(
+            df_fac_chk["N_Size"], df_fac_chk["Features_Count"],
+            df_fac_chk["Imbalance"], df_fac_chk["Noise_Level"], df_fac_chk["Seed"]
+        )
+    )
+
+fac_tasks = []
+for n_sz, p_feat, imb_tup, imb_str, nl in fac_scenarios:
+    pending_seeds = [s for s in range(SIM_SEEDS) if (n_sz, p_feat, imb_str, nl, s) not in completed_fac_seeds]
+    if pending_seeds:
+        fac_tasks.append((n_sz, p_feat, imb_tup, imb_str, nl, pending_seeds))
+
+fac_dgp_cache = {}
+for n_sz, p_feat, imb_tup, imb_str, nl, pending_seeds in tqdm(fac_tasks, desc="Failure Boundaries Grid"):
+    dgp_k = (p_feat, imb_str, nl)
+    if dgp_k not in fac_dgp_cache:
+        fac_dgp_cache[dgp_k] = build_ext_dgp_pool_and_ref(
+            n_features=p_feat, imbalance=imb_tup, class_sep=0.8, noise_type="Boundary", noise_level=nl, dgp_seed=DGP_SEED
+        )
+    X_pool, y_pool, X_ref, y_ref, pos_idx, neg_idx, pos_rate = fac_dgp_cache[dgp_k]
+
+    buffer_rows = []
+    for s_idx in pending_seeds:
+        X_sample, y_sample = ext_stratified_subsample(X_pool, y_pool, pos_idx, neg_idx, pos_rate, n_sz, s_idx)
+        n_events = int(np.sum(y_sample == 1))
+        epv = n_events / float(p_feat)
+        X_tr, X_te, y_tr, y_te = train_test_split(X_sample, y_sample, test_size=0.20, random_state=s_idx, stratify=y_sample)
+
+        clf_h = get_ext_model("RandomForest", s_idx, balanced=True)
+        clf_h.fit(X_tr, y_tr)
+        auc_h = roc_auc_score(y_te, clf_h.predict_proba(X_te)[:, 1]) if len(np.unique(y_te)) > 1 else np.nan
+        ref_auc_h = roc_auc_score(y_ref, clf_h.predict_proba(X_ref)[:, 1])
+
+        auc_rep_cv, p_ref_rep = fit_predict_repeated_cv_ensemble(
+            "RandomForest", X_sample, y_sample, X_ref, s_idx, n_repeats=5, n_splits=5, balanced=True
+        )
+        ref_auc_rep = roc_auc_score(y_ref, p_ref_rep)
+
+        buffer_rows.append({
+            "N_Size": n_sz, "Features_Count": p_feat, "Imbalance": imb_str, "Noise_Level": nl, "Seed": s_idx,
+            "Minority_Events": n_events, "EPV": epv,
+            "AUC_Holdout": auc_h, "Reference_AUC_Holdout": ref_auc_h,
+            "Bias_Holdout": (auc_h - ref_auc_h) if not np.isnan(auc_h) else np.nan,
+            "AUC_Repeated_CV": auc_rep_cv, "Reference_AUC_RepCV": ref_auc_rep,
+            "Bias_Repeated_CV": (auc_rep_cv - ref_auc_rep) if not np.isnan(auc_rep_cv) else np.nan,
+        })
+
+        if len(buffer_rows) >= CHECKPOINT_EVERY:
+            pd.DataFrame(buffer_rows).to_csv(FAC_CSV, mode="a", header=not os.path.exists(FAC_CSV), index=False)
+            buffer_rows = []
+
+    if buffer_rows:
+        pd.DataFrame(buffer_rows).to_csv(FAC_CSV, mode="a", header=not os.path.exists(FAC_CSV), index=False)
+
+
+# Model Selection Error and Selection Optimism
+
+SEL_CSV = os.path.join(EXT_DATA_DIR, "Model_Selection_Optimism_Log.csv")
+sel_sizes = [75, 150, 300, 500]
+sel_imbs = ["50/50", "80/20", "95/5"]
+sel_models = ["LogisticRegression", "RandomForest", "XGBoost"]
+
+completed_sel_seeds = set()
+if os.path.exists(SEL_CSV) and os.path.getsize(SEL_CSV) > 0:
+    df_sel_chk = pd.read_csv(SEL_CSV).drop_duplicates(subset=["Imbalance", "N_Size", "Seed"])
+    df_sel_chk.to_csv(SEL_CSV, index=False)
+    completed_sel_seeds = set(zip(df_sel_chk["Imbalance"], df_sel_chk["N_Size"], df_sel_chk["Seed"]))
+
+sel_tasks = []
+for imb in sel_imbs:
+    for n_sz in sel_sizes:
+        pending_seeds = [s for s in range(SIM_SEEDS) if (imb, n_sz, s) not in completed_sel_seeds]
+        if pending_seeds:
+            sel_tasks.append((imb, n_sz, pending_seeds))
+
+for imb_str, n_sz, pending_seeds in tqdm(sel_tasks, desc="Model Selection Optimism"):
+    X_pool, y_pool, X_ref, y_ref, pos_idx, neg_idx, pos_rate = ext_dgp_cache[imb_str]
+    buffer_rows = []
+
+    for s_idx in pending_seeds:
+        X_sample, y_sample = ext_stratified_subsample(X_pool, y_pool, pos_idx, neg_idx, pos_rate, n_sz, s_idx)
+        X_tr, X_te, y_tr, y_te = train_test_split(X_sample, y_sample, test_size=0.20, random_state=s_idx, stratify=y_sample)
+
+        row = {"Imbalance": imb_str, "N_Size": n_sz, "Seed": s_idx}
+        for m_name in sel_models:
+            clf_h = get_ext_model(m_name, s_idx, balanced=True)
+            clf_h.fit(X_tr, y_tr)
+            auc_h = roc_auc_score(y_te, clf_h.predict_proba(X_te)[:, 1]) if len(np.unique(y_te)) > 1 else np.nan
+            ref_h = roc_auc_score(y_ref, clf_h.predict_proba(X_ref)[:, 1])
+
+            auc_r, p_ref_r = fit_predict_repeated_cv_ensemble(
+                m_name, X_sample, y_sample, X_ref, s_idx, n_repeats=5, n_splits=5, balanced=True
+            )
+            ref_r = roc_auc_score(y_ref, p_ref_r)
+
+            row[f"{m_name}_Holdout_AUC"] = auc_h
+            row[f"{m_name}_Ref_Holdout_AUC"] = ref_h
+            row[f"{m_name}_RepCV_AUC"] = auc_r
+            row[f"{m_name}_Ref_RepCV_AUC"] = ref_r
+
+        buffer_rows.append(row)
+        if len(buffer_rows) >= CHECKPOINT_EVERY:
+            pd.DataFrame(buffer_rows).to_csv(SEL_CSV, mode="a", header=not os.path.exists(SEL_CSV), index=False)
+            buffer_rows = []
+
+    if buffer_rows:
+        pd.DataFrame(buffer_rows).to_csv(SEL_CSV, mode="a", header=not os.path.exists(SEL_CSV), index=False)
+
+
+# Analytical Sample-Size Benchmarking and Final Summary Exports
+
+def compute_riley_sample_size(X_pool, y_pool, n_params=15, shrinkage_target=0.90, delta_r2=0.05, margin_risk=0.05):
+    """
+    Compute closed-form minimum sample size following Riley et al. (BMJ, 2020):
+      1. Global shrinkage >= 0.90
+      2. Apparent-to-adjusted Nagelkerke R^2 difference <= 0.05
+      3. Overall outcome risk precision margin <= 0.05
+    """
+    lr_pop = LogisticRegression(C=1e6, max_iter=1000)
+    lr_pop.fit(X_pool, y_pool)
+    p_pop = np.clip(lr_pop.predict_proba(X_pool)[:, 1], 1e-12, 1.0 - 1e-12)
+    phi = float(np.mean(y_pool))
+
+    ll_model = float(np.sum(y_pool * np.log(p_pop) + (1.0 - y_pool) * np.log(1.0 - p_pop)))
+    ll_null = float(len(y_pool) * (phi * np.log(phi) + (1.0 - phi) * np.log(1.0 - phi)))
+
+    r2_cs = 1.0 - np.exp(2.0 * (ll_null - ll_model) / len(y_pool))
+    r2_cs_max = 1.0 - np.exp(2.0 * ll_null / len(y_pool))
+    pop_auc = float(roc_auc_score(y_pool, p_pop))
+
+    n1 = int(np.ceil(n_params / ((shrinkage_target - 1.0) * np.log(1.0 - (r2_cs / shrinkage_target)))))
+    s_req = r2_cs / (r2_cs + delta_r2 * r2_cs_max)
+    s_eff = max(shrinkage_target, s_req)
+    n2 = int(np.ceil(n_params / ((s_eff - 1.0) * np.log(1.0 - (r2_cs / s_eff)))))
+    n3 = int(np.ceil(((1.96 / margin_risk) ** 2) * phi * (1.0 - phi)))
+
+    n_riley = max(n1, n2, n3)
+    return {
+        "Realized_Prevalence": round(phi, 3),
+        "Asymptotic_LR_AUC": round(pop_auc, 3),
+        "Cox_Snell_R2": round(r2_cs, 4),
+        "Riley_N_Shrinkage": n1,
+        "Riley_N_Nagelkerke": n2,
+        "Riley_N_RiskPrec": n3,
+        "Riley_Minimum_N": n_riley,
+        "Riley_Events_Required": round(n_riley * phi, 1),
+    }
+
+
+def estimate_threshold_powerlaw(n_vals, y_vals, target_y):
+    n_arr = np.asarray(n_vals, dtype=float)
+    y_arr = np.asarray(y_vals, dtype=float)
+    mask = np.isfinite(y_arr) & (y_arr > 0)
+    if np.sum(mask) < 3:
+        return "N/A"
+    try:
+        a, b = curve_fit(lambda x, a_, b_: a_ * (x ** b_), n_arr[mask], y_arr[mask], p0=[1.0, -0.5], maxfev=10000)[0]
+        if b >= -0.02 or a <= 0:
+            return "> 1000"
+        n_est = (target_y / a) ** (1.0 / b)
+        if not np.isfinite(n_est) or n_est > 1500:
+            return "> 1500"
+        return int(np.round(n_est / 5.0) * 5.0)
+    except Exception:
+        return "N/A"
+
+
+palette_strat = {"Single Holdout (80/20)": "#d95f02", "Repeated 5-Fold CV (5x5)": "#1b9e77"}
+
+# Calibration and patient-level risk drift summary (Supplementary Table S9)
+df_cal = pd.read_csv(CAL_CSV).drop_duplicates(subset=cal_key_cols + ["Seed"])
+df_drift = pd.read_csv(DRIFT_CSV).drop_duplicates(subset=cal_key_cols)
+
+cal_agg = df_cal.groupby(cal_key_cols).agg(
+    Internal_AUC_Mean=("Internal_AUC", "mean"),
+    Internal_AUC_SD=("Internal_AUC", "std"),
+    Ref_AUC_Mean=("Reference_AUC", "mean"),
+    Ref_Brier_Mean=("Reference_Brier", "mean"),
+    Ref_Brier_SD=("Reference_Brier", "std"),
+    Ref_ECE_Mean=("Reference_ECE", "mean"),
+    Cal_Intercept_Mean=("Cal_Intercept", "mean"),
+    Cal_Intercept_SD=("Cal_Intercept", "std"),
+    Cal_Slope_Mean=("Cal_Slope", "mean"),
+    Cal_Slope_SD=("Cal_Slope", "std"),
+    Cal_Slope_IQR=("Cal_Slope", lambda s: np.percentile(s.dropna(), 75) - np.percentile(s.dropna(), 25)),
+).reset_index()
+
+df_cal_full = cal_agg.merge(df_drift, on=cal_key_cols, how="left")
+df_cal_full.to_excel(os.path.join(EXT_TABLES_DIR, "Calibration_and_Patient_Risk_Instability.xlsx"), index=False)
+
+model_order = ["LR (Unweighted)", "XGBoost", "RF (Unweighted)"]
+model_titles = {"LR (Unweighted)": "Logistic Regression", "XGBoost": "XGBoost", "RF (Unweighted)": "Random Forest"}
+
+for imb_lbl, out_name in [
+    ("80/20", "Calibration_Slope_and_Brier_Instability.png"),
+    ("95/5", "Calibration_Slope_and_Brier_Instability_95_5.png"),
+]:
+    fig, axes = plt.subplots(2, 3, figsize=(18, 9.5), sharex=True)
+    for col_i, m_lbl in enumerate(model_order):
+        sub = df_cal[(df_cal["Imbalance"] == imb_lbl) & (df_cal["Model_Label"] == m_lbl)]
+
+        sns.boxplot(
+            x="N_Size", y="Cal_Slope", hue="Validation_Strategy", data=sub,
+            palette=palette_strat, showfliers=False, ax=axes[0, col_i]
+        )
+        axes[0, col_i].axhline(1.0, color="black", ls="--", lw=1.2, label="Ideal Slope = 1.0")
+        axes[0, col_i].set_ylim(0.15, 2.15)
+        axes[0, col_i].set_title(f"{model_titles[m_lbl]} - Calibration Slope ({imb_lbl})", fontweight="bold")
+        axes[0, col_i].set_ylabel("Reference Calibration Slope" if col_i == 0 else "")
+        axes[0, col_i].grid(True, ls="--", alpha=0.35)
+        if col_i == 2:
+            axes[0, col_i].legend(fontsize=8, frameon=True, loc="upper right")
+        elif axes[0, col_i].get_legend() is not None:
+            axes[0, col_i].get_legend().remove()
+
+        sns.boxplot(
+            x="N_Size", y="Reference_Brier", hue="Validation_Strategy", data=sub,
+            palette=palette_strat, showfliers=False, ax=axes[1, col_i]
+        )
+        axes[1, col_i].set_title(f"{model_titles[m_lbl]} - Brier Score ({imb_lbl})", fontweight="bold")
+        axes[1, col_i].set_xlabel("Cohort Sample Size (N)")
+        axes[1, col_i].set_ylabel("Reference Brier Score" if col_i == 0 else "")
+        axes[1, col_i].grid(True, ls="--", alpha=0.35)
+        if axes[1, col_i].get_legend() is not None:
+            axes[1, col_i].get_legend().remove()
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(EXT_FIGS_DIR, out_name), dpi=300, bbox_inches="tight")
+    plt.close()
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.2))
+sub_dr = df_cal_full[df_cal_full["Model_Label"] == "RF (Unweighted)"]
+for imb_lbl, ls_sty in [("50/50", "-"), ("80/20", "--"), ("95/5", ":")]:
+    for strat_lbl, col_c in palette_strat.items():
+        s_d = sub_dr[(sub_dr["Imbalance"] == imb_lbl) & (sub_dr["Validation_Strategy"] == strat_lbl)].sort_values("N_Size")
+        lbl_txt = f"{strat_lbl.split(' ')[0]} ({imb_lbl})"
+        axes[0].plot(s_d["N_Size"], s_d["Patient_Prob_SD_Median"], color=col_c, ls=ls_sty, marker="o", lw=2, label=lbl_txt)
+        axes[1].plot(s_d["N_Size"], s_d["Pairwise_Flip_Pct_PrevThr"], color=col_c, ls=ls_sty, marker="s", lw=2, label=lbl_txt)
+
+axes[0].set_title("(a) Individual Patient Risk SD Across Partitions", fontweight="bold")
+axes[0].set_xlabel("Cohort Sample Size (N)")
+axes[0].set_ylabel("Median Within-Patient Probability SD")
+axes[0].grid(True, ls="--", alpha=0.4)
+axes[0].legend(fontsize=7.5, ncol=2, frameon=True)
+
+axes[1].set_title("(b) Pairwise Clinical Decision Flip Rate (Prevalence Threshold)", fontweight="bold")
+axes[1].set_xlabel("Cohort Sample Size (N)")
+axes[1].set_ylabel("Decision Disagreement Across Seeds (%)")
+axes[1].grid(True, ls="--", alpha=0.4)
+
+plt.tight_layout()
+plt.savefig(os.path.join(EXT_FIGS_DIR, "Patient_Risk_Drift_and_Decision_Flip.png"), dpi=300, bbox_inches="tight")
+plt.close()
+
+# Empirical 95% confidence interval coverage (Supplementary Figure S9)
+df_cov = pd.read_csv(COV_CSV).drop_duplicates(subset=["Imbalance", "N_Size", "Model_Name", "Cohort_Seed"])
+asymp_ref = df_cov.groupby(["Imbalance", "N_Size", "Model_Name"])["True_Cohort_Ref_AUC"].transform("mean")
+df_cov["Asymptotic_N_Ref_AUC"] = asymp_ref
+df_cov["Naive_Covers_Asymp_Ref"] = (
+    (df_cov["Mean_Split_AUC"] - df_cov["Naive_Width"] / 2.0 <= asymp_ref)
+    & (asymp_ref <= df_cov["Mean_Split_AUC"] + df_cov["Naive_Width"] / 2.0)
+).astype(int)
+df_cov["NB_Covers_Asymp_Ref"] = (
+    (df_cov["Mean_Split_AUC"] - df_cov["NB_Width"] / 2.0 <= asymp_ref)
+    & (asymp_ref <= df_cov["Mean_Split_AUC"] + df_cov["NB_Width"] / 2.0)
+).astype(int)
+
+cov_summary = df_cov.groupby(["Imbalance", "N_Size", "Model_Name"]).agg(
+    Cohorts=("Cohort_Seed", "count"),
+    Mean_Naive_Width=("Naive_Width", "mean"),
+    Mean_NB_Width=("NB_Width", "mean"),
+    Naive_Coverage_CohortRef_Pct=("Naive_Covers_Cohort_Ref", lambda s: np.mean(s) * 100.0),
+    NB_Coverage_CohortRef_Pct=("NB_Covers_Cohort_Ref", lambda s: np.mean(s) * 100.0),
+    Naive_Coverage_AsympRef_Pct=("Naive_Covers_Asymp_Ref", lambda s: np.mean(s) * 100.0),
+    NB_Coverage_AsympRef_Pct=("NB_Covers_Asymp_Ref", lambda s: np.mean(s) * 100.0),
+).reset_index()
+cov_summary.to_excel(os.path.join(EXT_TABLES_DIR, "Empirical_95CI_Coverage_Summary.xlsx"), index=False)
+
+fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2), sharey=True)
+for idx, m_nm in enumerate(["LogisticRegression", "RandomForest"]):
+    for imb_lbl, ls_sty in [("50/50", "-"), ("80/20", "--")]:
+        sub_c = cov_summary[(cov_summary["Model_Name"] == m_nm) & (cov_summary["Imbalance"] == imb_lbl)].sort_values("N_Size")
+        axes[idx].plot(sub_c["N_Size"], sub_c["Naive_Coverage_CohortRef_Pct"], color="#e31a1c", ls=ls_sty, marker="o", lw=2.2, label=f"Naive MC CI ({imb_lbl})")
+        axes[idx].plot(sub_c["N_Size"], sub_c["NB_Coverage_CohortRef_Pct"], color="#1f78b4", ls=ls_sty, marker="^", lw=2.2, label=f"Nadeau-Bengio CI ({imb_lbl})")
+    axes[idx].axhline(95.0, color="black", ls=":", lw=1.5, label="Nominal 95% Target")
+    axes[idx].set_ylim(0, 103)
+    axes[idx].set_title(f"Empirical 95% CI Coverage ({m_nm})", fontweight="bold")
+    axes[idx].set_xlabel("Cohort Sample Size (N)")
+    axes[idx].grid(True, ls="--", alpha=0.4)
+    if idx == 0:
+        axes[idx].set_ylabel("Empirical Coverage of True Reference AUC (%)")
+    axes[idx].legend(fontsize=8, frameon=True, loc="lower right")
+plt.tight_layout()
+plt.savefig(os.path.join(EXT_FIGS_DIR, "Empirical_95CI_Coverage_Comparison.png"), dpi=300, bbox_inches="tight")
+plt.close()
+
+# Analytical vs empirical sample sizes (Supplementary Table S10)
+riley_rows = []
+for imb_tup, imb_str in cal_imbalances:
+    X_pool, y_pool, X_ref, y_ref, pos_idx, neg_idx, pos_rate = ext_dgp_cache[imb_str]
+    riley = compute_riley_sample_size(X_pool, y_pool, n_params=15)
+
+    for m_label in ["LR (Unweighted)", "RF (Unweighted)", "XGBoost"]:
+        sub_h = df_cal[(df_cal["Imbalance"] == imb_str) & (df_cal["Model_Label"] == m_label) & (df_cal["Validation_Strategy"] == "Single Holdout (80/20)")]
+        sub_r = df_cal[(df_cal["Imbalance"] == imb_str) & (df_cal["Model_Label"] == m_label) & (df_cal["Validation_Strategy"] == "Repeated 5-Fold CV (5x5)")]
+
+        sd_h = sub_h.groupby("N_Size")["Internal_AUC"].std().dropna()
+        sd_r = sub_r.groupby("N_Size")["Internal_AUC"].std().dropna()
+        rmse_h = sub_h.assign(sq=(sub_h["Internal_AUC"] - sub_h["Reference_AUC"]) ** 2).groupby("N_Size")["sq"].mean().apply(np.sqrt).dropna()
+        rmse_r = sub_r.assign(sq=(sub_r["Internal_AUC"] - sub_r["Reference_AUC"]) ** 2).groupby("N_Size")["sq"].mean().apply(np.sqrt).dropna()
+
+        riley_rows.append({
+            "Imbalance": imb_str,
+            "Model": m_label,
+            **riley,
+            "Emp_Holdout_N_SD025": estimate_threshold_powerlaw(sd_h.index, sd_h.values, 0.025),
+            "Emp_RepCV_N_SD025": estimate_threshold_powerlaw(sd_r.index, sd_r.values, 0.025),
+            "Emp_Holdout_N_RMSE050": estimate_threshold_powerlaw(rmse_h.index, rmse_h.values, 0.050),
+            "Emp_RepCV_N_RMSE050": estimate_threshold_powerlaw(rmse_r.index, rmse_r.values, 0.050),
+        })
+
+df_riley = pd.DataFrame(riley_rows)
+df_riley.to_excel(os.path.join(EXT_TABLES_DIR, "Analytical_vs_Empirical_Sample_Sizes.xlsx"), index=False)
+
+def to_num_capped(v, cap=1600):
+    return float(v) if isinstance(v, (int, float)) else float(cap)
+
+df_riley_plot = df_riley.copy()
+df_riley_plot["Holdout_Num"] = df_riley_plot["Emp_Holdout_N_SD025"].apply(to_num_capped)
+df_riley_plot["RepCV_Num"] = df_riley_plot["Emp_RepCV_N_SD025"].apply(to_num_capped)
+
+fig, axes = plt.subplots(1, 3, figsize=(16, 5), sharey=True)
+for idx, imb_str in enumerate(["50/50", "80/20", "95/5"]):
+    sub_p = df_riley_plot[df_riley_plot["Imbalance"] == imb_str]
+    x_pos = np.arange(len(sub_p))
+    w = 0.26
+    axes[idx].bar(x_pos - w, sub_p["Riley_Minimum_N"], width=w, color="#4daf4a", label="Riley et al. (2020) Analytical N")
+    axes[idx].bar(x_pos, sub_p["RepCV_Num"], width=w, color="#1b9e77", label="Empirical Repeated CV (SD <= 0.025)")
+    axes[idx].bar(x_pos + w, sub_p["Holdout_Num"], width=w, color="#d95f02", label="Empirical Single Holdout (SD <= 0.025)")
+    axes[idx].axhline(1500, color="gray", ls=":", lw=1.2, label="Grid Cap (>1500)")
+    axes[idx].set_xticks(x_pos)
+    axes[idx].set_xticklabels(["LR", "RF", "XGBoost"], fontweight="bold")
+    axes[idx].set_title(f"Prevalence {imb_str}", fontweight="bold")
+    axes[idx].grid(True, axis="y", ls="--", alpha=0.35)
+    if idx == 0:
+        axes[idx].set_ylabel("Required Sample Size (N)")
+    if idx == 1:
+        axes[idx].legend(fontsize=8, frameon=True, loc="upper left")
+plt.tight_layout()
+plt.savefig(os.path.join(EXT_FIGS_DIR, "Analytical_vs_Empirical_Sample_Size.png"), dpi=300, bbox_inches="tight")
+plt.close()
+
+# Failure boundaries and factorial variance decomposition
+df_fac = pd.read_csv(FAC_CSV).drop_duplicates(subset=fac_key_cols)
+fac_summary = []
+for (n_sz, p_f, imb_s, nl), grp in df_fac.groupby(["N_Size", "Features_Count", "Imbalance", "Noise_Level"]):
+    fac_summary.append({
+        "N_Size": n_sz, "Features_Count": p_f, "Imbalance": imb_s, "Noise_Level": nl,
+        "Mean_Minority_Events": float(grp["Minority_Events"].mean()),
+        "Mean_EPV": float(grp["EPV"].mean()),
+        "Holdout_SD_AUC": float(grp["AUC_Holdout"].std()),
+        "Holdout_RMSE_AUC": float(np.sqrt(np.mean(grp["Bias_Holdout"].dropna() ** 2))),
+        "Holdout_Bias_AUC": float(grp["Bias_Holdout"].mean()),
+        "RepCV_SD_AUC": float(grp["AUC_Repeated_CV"].std()),
+        "RepCV_RMSE_AUC": float(np.sqrt(np.mean(grp["Bias_Repeated_CV"].dropna() ** 2))),
+        "RepCV_Bias_AUC": float(grp["Bias_Repeated_CV"].mean()),
+        "RepCV_Ref_AUC_Mean": float(grp["Reference_AUC_RepCV"].mean()),
+    })
+df_fac_sum = pd.DataFrame(fac_summary)
+df_fac_sum.to_excel(os.path.join(EXT_TABLES_DIR, "Failure_Boundaries_EPV_Summary.xlsx"), index=False)
+
+df_long_fac = pd.concat([
+    df_fac_sum.assign(Strategy="Holdout", SD_AUC=df_fac_sum["Holdout_SD_AUC"], RMSE_AUC=df_fac_sum["Holdout_RMSE_AUC"]),
+    df_fac_sum.assign(Strategy="RepCV", SD_AUC=df_fac_sum["RepCV_SD_AUC"], RMSE_AUC=df_fac_sum["RepCV_RMSE_AUC"]),
+], ignore_index=True)
+
+X_full_des = pd.get_dummies(
+    df_long_fac[["Strategy", "N_Size", "Imbalance", "Noise_Level", "Features_Count"]].astype(str),
+    drop_first=True, dtype=float
+)
+for col_a in [c for c in X_full_des.columns if c.startswith("Strategy_")]:
+    for col_b in [c for c in X_full_des.columns if c.startswith("Imbalance_")]:
+        X_full_des[f"{col_a}:x:{col_b}"] = X_full_des[col_a] * X_full_des[col_b]
+for col_a in [c for c in X_full_des.columns if c.startswith("Imbalance_")]:
+    for col_b in [c for c in X_full_des.columns if c.startswith("Noise_Level_")]:
+        X_full_des[f"{col_a}:x:{col_b}"] = X_full_des[col_a] * X_full_des[col_b]
+
+X_mat_full = np.column_stack([np.ones(len(X_full_des)), X_full_des.values])
+
+def ols_sse(X_m, y_v):
+    beta, _, _, _ = np.linalg.lstsq(X_m, y_v, rcond=None)
+    return float(np.sum((y_v - X_m @ beta) ** 2))
+
+decomp_rows = []
+for outcome_col in ["SD_AUC", "RMSE_AUC"]:
+    y_vec = df_long_fac[outcome_col].values
+    ss_total = float(np.sum((y_vec - np.mean(y_vec)) ** 2))
+    ss_err_full = ols_sse(X_mat_full, y_vec)
+    r2_full = 1.0 - ss_err_full / ss_total
+
+    term_groups = {
+        "Validation Strategy": [c for c in X_full_des.columns if c.startswith("Strategy_") and ":x:" not in c],
+        "Cohort Size (N)": [c for c in X_full_des.columns if c.startswith("N_Size_") and ":x:" not in c],
+        "Class Imbalance": [c for c in X_full_des.columns if c.startswith("Imbalance_") and ":x:" not in c],
+        "Boundary Noise (eta)": [c for c in X_full_des.columns if c.startswith("Noise_Level_") and ":x:" not in c],
+        "Feature Dimensionality (p)": [c for c in X_full_des.columns if c.startswith("Features_Count_") and ":x:" not in c],
+        "Strategy x Imbalance Interaction": [c for c in X_full_des.columns if c.startswith("Strategy_") and ":x:Imbalance_" in c],
+        "Imbalance x Noise Interaction": [c for c in X_full_des.columns if c.startswith("Imbalance_") and ":x:Noise_Level_" in c],
+    }
+
+    for t_name, cols_t in term_groups.items():
+        if not cols_t:
+            continue
+        keep_cols = [c for c in X_full_des.columns if c not in cols_t]
+        X_red = np.column_stack([np.ones(len(X_full_des)), X_full_des[keep_cols].values])
+        ss_err_red = ols_sse(X_red, y_vec)
+        ss_term = max(0.0, ss_err_red - ss_err_full)
+        partial_eta2 = ss_term / (ss_term + ss_err_full)
+        pct_total_var = (ss_term / ss_total) * 100.0
+        decomp_rows.append({
+            "Outcome": outcome_col, "Factor_or_Interaction": t_name,
+            "Full_Model_R2": round(r2_full, 4),
+            "Partial_Eta_Squared": round(partial_eta2, 4),
+            "Total_Variance_Explained_Pct": round(pct_total_var, 2),
+        })
+
+df_decomp = pd.DataFrame(decomp_rows)
+df_decomp.to_excel(os.path.join(EXT_TABLES_DIR, "Factorial_Variance_Decomposition.xlsx"), index=False)
+
+fig, axes = plt.subplots(1, 2, figsize=(15, 5.4), gridspec_kw={"wspace": 0.28})
+sub_dec = df_decomp[df_decomp["Outcome"] == "RMSE_AUC"].sort_values("Partial_Eta_Squared", ascending=True)
+axes[0].barh(sub_dec["Factor_or_Interaction"], sub_dec["Partial_Eta_Squared"], color="#3182bd")
+axes[0].set_title("(a) Variance Explained in RMSE_AUC", fontweight="bold", pad=10)
+axes[0].set_xlabel("Partial Eta-Squared")
+axes[0].grid(True, axis="x", ls="--", alpha=0.4)
+
+sub_epv = df_fac_sum[df_fac_sum["Features_Count"] == 15]
+for nl_val, col_c in [(0.05, "#2c7bb6"), (0.15, "#fdae61"), (0.25, "#d7191c")]:
+    s_e = sub_epv[sub_epv["Noise_Level"] == nl_val].sort_values("Mean_Minority_Events")
+    axes[1].scatter(s_e["Mean_Minority_Events"], s_e["RepCV_RMSE_AUC"], color=col_c, alpha=0.88, s=50, label=f"Repeated CV (eta={nl_val})")
+    axes[1].scatter(s_e["Mean_Minority_Events"], s_e["Holdout_RMSE_AUC"], color=col_c, alpha=0.40, marker="x", s=45)
+axes[1].axvline(10, color="black", ls="--", lw=1.2, label="Critical Minority Count (m=10)")
+axes[1].axhline(0.05, color="gray", ls=":", lw=1.2, label="RMSE_AUC = 0.05 Benchmark")
+axes[1].set_xscale("log")
+axes[1].set_title("(b) Residual RMSE_AUC vs. Minority Events", fontweight="bold", pad=10)
+axes[1].set_xlabel("Absolute Minority Events in Cohort (log scale)")
+axes[1].set_ylabel("Estimation Error (RMSE_AUC vs. Reference)")
+axes[1].text(0.03, 0.96, "Circles = Repeated CV; Crosses = Single Holdout", transform=axes[1].transAxes, fontsize=8, va="top")
+axes[1].legend(fontsize=7.5, frameon=True, loc="upper right")
+axes[1].grid(True, ls="--", alpha=0.4)
+plt.savefig(os.path.join(EXT_FIGS_DIR, "Factorial_Variance_Decomposition_and_EPV.png"), dpi=300, bbox_inches="tight")
+plt.close()
+
+# Model selection error, selection regret, and optimism (Supplementary Figure S10)
+df_sel = pd.read_csv(SEL_CSV).drop_duplicates(subset=["Imbalance", "N_Size", "Seed"])
+sel_summary_rows = []
+
+for (imb_str, n_sz), grp in df_sel.groupby(["Imbalance", "N_Size"]):
+    true_means_h = {m: float(grp[f"{m}_Ref_Holdout_AUC"].mean()) for m in sel_models}
+    true_means_r = {m: float(grp[f"{m}_Ref_RepCV_AUC"].mean()) for m in sel_models}
+    asymp_winner_h = max(true_means_h, key=true_means_h.get)
+    asymp_winner_r = max(true_means_r, key=true_means_r.get)
+
+    for strat, app_suf, ref_suf, true_best in [
+        ("Single Holdout (80/20)", "_Holdout_AUC", "_Ref_Holdout_AUC", asymp_winner_h),
+        ("Repeated 5-Fold CV (5x5)", "_RepCV_AUC", "_Ref_RepCV_AUC", asymp_winner_r),
+    ]:
+        wrong_vs_seed_oracle = 0
+        wrong_vs_asymp_best = 0
+        optimism_list = []
+        regret_list = []
+        valid_seeds = 0
+
+        for _, r in grp.iterrows():
+            app_scores = {m: r[f"{m}{app_suf}"] for m in sel_models}
+            ref_scores = {m: r[f"{m}{ref_suf}"] for m in sel_models}
+            if any(np.isnan(v) for v in app_scores.values()):
+                continue
+            valid_seeds += 1
+            chosen = max(app_scores, key=app_scores.get)
+            seed_oracle = max(ref_scores, key=ref_scores.get)
+
+            if chosen != seed_oracle:
+                wrong_vs_seed_oracle += 1
+            if chosen != true_best:
+                wrong_vs_asymp_best += 1
+
+            optimism_list.append(app_scores[chosen] - ref_scores[chosen])
+            regret_list.append(ref_scores[seed_oracle] - ref_scores[chosen])
+
+        sel_summary_rows.append({
+            "Imbalance": imb_str, "N_Size": n_sz, "Validation_Strategy": strat,
+            "Valid_Seeds": valid_seeds,
+            "True_Asymptotic_Winner": true_best,
+            "Wrong_Selection_vs_AsympBest_Pct": round(100.0 * wrong_vs_asymp_best / max(valid_seeds, 1), 1),
+            "Wrong_Selection_vs_SeedOracle_Pct": round(100.0 * wrong_vs_seed_oracle / max(valid_seeds, 1), 1),
+            "Selection_Optimism_Mean": round(float(np.mean(optimism_list)), 4),
+            "Selection_Optimism_SD": round(float(np.std(optimism_list, ddof=1)), 4),
+            "Mean_Selection_Regret_AUC": round(float(np.mean(regret_list)), 4),
+            "P95_Selection_Regret_AUC": round(float(np.percentile(regret_list, 95)), 4),
+        })
+
+df_sel_sum = pd.DataFrame(sel_summary_rows)
+df_sel_sum.to_excel(os.path.join(EXT_TABLES_DIR, "Model_Selection_Error_and_Optimism.xlsx"), index=False)
+
+fig, axes = plt.subplots(1, 3, figsize=(18.5, 5.2))
+for imb_lbl, ls_sty in [("50/50", "-"), ("80/20", "--"), ("95/5", ":")]:
+    for strat_lbl, col_c in palette_strat.items():
+        sub_2 = df_sel_sum[
+            (df_sel_sum["Imbalance"] == imb_lbl) & (df_sel_sum["Validation_Strategy"] == strat_lbl)
+        ].sort_values("N_Size")
+        lbl_txt = f"{strat_lbl.split(' ')[0]} ({imb_lbl})"
+        axes[0].plot(sub_2["N_Size"], sub_2["Wrong_Selection_vs_AsympBest_Pct"], color=col_c, ls=ls_sty, marker="o", lw=2, label=lbl_txt)
+        axes[1].plot(sub_2["N_Size"], sub_2["Mean_Selection_Regret_AUC"], color=col_c, ls=ls_sty, marker="^", lw=2, label=lbl_txt)
+        axes[2].plot(sub_2["N_Size"], sub_2["Selection_Optimism_Mean"], color=col_c, ls=ls_sty, marker="s", lw=2, label=lbl_txt)
+
+axes[0].set_title("(a) Wrong-Model Selection Rate", fontweight="bold")
+axes[0].set_xlabel("Cohort Sample Size (N)")
+axes[0].set_ylabel("Suboptimal Selection Rate (%)")
+axes[0].grid(True, ls="--", alpha=0.4)
+axes[0].legend(fontsize=7.5, ncol=2, frameon=True)
+
+axes[1].set_title("(b) True AUC Loss (Selection Regret)", fontweight="bold")
+axes[1].set_xlabel("Cohort Sample Size (N)")
+axes[1].set_ylabel("Mean AUC Regret vs. Seed Oracle")
+axes[1].grid(True, ls="--", alpha=0.4)
+
+axes[2].axhline(0.0, color="black", ls=":", lw=1.2)
+axes[2].set_title("(c) Selection Optimism (Winner's Curse)", fontweight="bold")
+axes[2].set_xlabel("Cohort Sample Size (N)")
+axes[2].set_ylabel("Apparent Minus True Reference AUC")
+axes[2].grid(True, ls="--", alpha=0.4)
+
+plt.tight_layout()
+plt.savefig(os.path.join(EXT_FIGS_DIR, "Model_Selection_Error_and_Optimism.png"), dpi=300, bbox_inches="tight")
+plt.close()
+
+print("All extended simulation outputs exported.")
